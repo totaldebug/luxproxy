@@ -156,6 +156,10 @@ impl DiagnosticReport {
       "| 3. TLS-PSK Handshake | {} | {} |\n",
       if self.outcome.tls_psk.handshake_succeeded {
         "PASS"
+      } else if self.outcome.plain_protocol.valid_dataframe {
+        "SKIPPED (unencrypted dongle)"
+      } else if !self.outcome.tcp.reachable {
+        "SKIPPED (TCP unreachable)"
       } else if self.outcome.tls_psk.psk_configured {
         "FAIL"
       } else {

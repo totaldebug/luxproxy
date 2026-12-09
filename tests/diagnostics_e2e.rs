@@ -385,7 +385,11 @@ fn e2e_plain_unencrypted_dongle_detected() {
     port,
     dongle_serial: "BA11223344".to_string(),
     inverter_serial: "0000000000".to_string(),
-    psk: None,
+    psk: Some(PskCredentials {
+      identity: "lux-test-identity".to_string(),
+      key_bytes: vec![0x11; 16],
+      source: PskSource::CompileTimeDerived,
+    }),
     preferred_cipher: None,
     connect_timeout: Duration::from_secs(2),
     read_timeout: Duration::from_secs(2),
@@ -397,5 +401,6 @@ fn e2e_plain_unencrypted_dongle_detected() {
   let outcome = run_diagnostics(&config, &mut redactor, |_| {});
   assert!(outcome.tcp.reachable);
   assert!(outcome.plain_protocol.valid_dataframe);
-  assert_eq!(outcome.proxy_feasible, "INCONCLUSIVE_NO_PSK");
+  assert!(outcome.tls_psk.attempts.is_empty());
+  assert_eq!(outcome.proxy_feasible, "UNENCRYPTED_NO_PROXY_NEEDED");
 }

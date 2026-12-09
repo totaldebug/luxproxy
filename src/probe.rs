@@ -489,6 +489,44 @@ where
     }
   };
 
+  if plain_protocol.valid_dataframe {
+    logger.log(
+      "TLS-PSK",
+      "OK",
+      "Skipping TLS-PSK handshake because this dongle already speaks plain TCP (no proxy needed).",
+    );
+    return DiagnosticOutcome {
+      tcp,
+      plain_protocol,
+      tls_psk: TlsPskProbeResult {
+        psk_configured: config.psk.is_some(),
+        psk_source: config
+          .psk
+          .as_ref()
+          .map(|p| p.source.clone())
+          .unwrap_or(PskSource::None),
+        psk_byte_length: config.psk.as_ref().map(|p| p.key_bytes.len()),
+        handshake_succeeded: false,
+        negotiated_tls_version: None,
+        negotiated_cipher: None,
+        psk_identity_hint_received: None,
+        attempts: Vec::new(),
+      },
+      inner_exchanges: Vec::new(),
+      stability: StabilityProbeResult {
+        attempted: false,
+        idle_seconds: 0,
+        stayed_alive_after_idle: false,
+        post_idle_read_succeeded: false,
+        reconnect_succeeded: false,
+        notes: "Skipped because dongle is unencrypted and works directly over plain TCP."
+          .to_string(),
+      },
+      proxy_feasible: "UNENCRYPTED_NO_PROXY_NEEDED".to_string(),
+      logs: logger.entries,
+    };
+  }
+
   // Stage 3: TLS-PSK Handshake Probe
   let Some(creds) = &config.psk else {
     logger.log(
