@@ -280,6 +280,31 @@ impl DiagnosticReport {
         if let Some(resp) = &ex.response_hex_redacted {
           md.push_str(&format!("  - Response (redacted): `{resp}`\n"));
         }
+        if let Some(frame) = &ex.parsed_frame {
+          if let Some(regs) = &frame.registers {
+            let start = usize::from(frame.start_register.unwrap_or(0));
+            let kind = match frame.device_function {
+              Some(0x03) => "Hold",
+              Some(0x04) => "Input",
+              _ => "Register",
+            };
+            md.push_str(&format!(
+              "\n<details>\n<summary>Decoded {kind} Registers ({start}..{})</summary>\n\n",
+              start + regs.len()
+            ));
+            md.push_str("| Register | Decimal | Hex |\n");
+            md.push_str("| :--- | :--- | :--- |\n");
+            for (offset, &val) in regs.iter().enumerate() {
+              md.push_str(&format!(
+                "| {} | {} | `0x{:04X}` |\n",
+                start + offset,
+                val,
+                val
+              ));
+            }
+            md.push_str("\n</details>\n\n");
+          }
+        }
       }
       md.push('\n');
     }

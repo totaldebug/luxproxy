@@ -339,6 +339,10 @@ fn e2e_tls_psk_mock_dongle_succeeds_and_redacts_all_secrets() {
   let json = report.to_redacted_json(&redactor).expect("json report");
   let psk_hex = hex::encode(&psk_bytes);
 
+  assert!(md.contains("Decoded Hold Registers (0..4)"));
+  assert!(md.contains("Decoded Input Registers (0..4)"));
+  assert!(md.contains("| 0 | 100 | `0x0064` |"));
+
   for rendered in [&md, &json] {
     assert!(!rendered.contains(dongle_sn), "dongle serial leaked!");
     assert!(!rendered.contains(inverter_sn), "inverter serial leaked!");

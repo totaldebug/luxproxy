@@ -73,7 +73,9 @@ pub struct RedactedFrameSummary {
   pub dongle_serial_redacted: String,
   pub inverter_serial_redacted: Option<String>,
   pub device_function: Option<u8>,
+  pub start_register: Option<u16>,
   pub register_byte_count: Option<u8>,
+  pub registers: Option<Vec<u16>>,
   pub crc_valid: Option<bool>,
   pub detected_inverter: Option<DetectedInverterInfo>,
 }
@@ -95,7 +97,9 @@ impl RedactedFrameSummary {
         .as_deref()
         .map(Redactor::redact_serial),
       device_function: frame.device_function,
+      start_register: frame.start_register,
       register_byte_count: frame.register_byte_count,
+      registers: frame.registers.clone(),
       crc_valid: frame.crc_valid,
       detected_inverter: frame.detected_inverter.clone(),
     }
@@ -455,23 +459,56 @@ where
     0,
     40,
   );
+  let mut plain_exchanges = Vec::new();
   let plain_protocol = match connect_tcp(&config.host, config.port, config.connect_timeout) {
     Ok((mut stream, _)) => {
       let _ = stream.set_read_timeout(Some(config.read_timeout));
       let _ = stream.set_write_timeout(Some(config.read_timeout));
-      let ex = exchange_dataframe(&mut stream, "plain_read_hold", &plain_req, redactor);
+      let ex = exchange_dataframe(&mut stream, "plain_read_hold_0_40", &plain_req, redactor);
       if ex.valid_dataframe {
         logger.log(
           "PLAIN",
           "OK",
           "Dongle replied with a valid unencrypted LuxPower DataFrame (this dongle may not require TLS-PSK).",
         );
+        let parsed_clone = ex.parsed_frame.clone();
+        let resp_hex_clone = ex.response_hex_redacted.clone();
+        let recv_bytes = ex.received_bytes;
+        plain_exchanges.push(ex);
+
+        let plain_input_req = build_read_registers_frame(
+          2,
+          &config.dongle_serial,
+          &config.inverter_serial,
+          DEVICE_FUNC_READ_INPUT,
+          0,
+          40,
+        );
+        let input_ex = exchange_dataframe(
+          &mut stream,
+          "plain_read_input_0_40",
+          &plain_input_req,
+          redactor,
+        );
+        if input_ex.valid_dataframe {
+          logger.log(
+            "PLAIN",
+            "OK",
+            format!(
+              "Plain Read Input Registers succeeded ({} bytes, {} ms).",
+              input_ex.received_bytes,
+              input_ex.round_trip_ms.unwrap_or(0)
+            ),
+          );
+        }
+        plain_exchanges.push(input_ex);
+
         PlainProtocolProbeResult {
           attempted: true,
-          received_bytes: ex.received_bytes,
+          received_bytes: recv_bytes,
           valid_dataframe: true,
-          parsed_frame: ex.parsed_frame,
-          response_hex_redacted: ex.response_hex_redacted,
+          parsed_frame: parsed_clone,
+          response_hex_redacted: resp_hex_clone,
           notes: "Dongle answered in plain TCP without encryption.".to_string(),
         }
       } else {
@@ -533,7 +570,7 @@ where
         psk_identity_hint_received: None,
         attempts: Vec::new(),
       },
-      inner_exchanges: Vec::new(),
+      inner_exchanges: plain_exchanges,
       stability: StabilityProbeResult {
         attempted: false,
         idle_seconds: 0,
@@ -568,7 +605,7 @@ where
         psk_identity_hint_received: None,
         attempts: Vec::new(),
       },
-      inner_exchanges: Vec::new(),
+      inner_exchanges: plain_exchanges,
       stability: StabilityProbeResult {
         attempted: false,
         idle_seconds: 0,

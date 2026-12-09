@@ -183,7 +183,9 @@ pub struct ParsedDataFrame {
   pub dongle_serial_raw: String,
   pub inverter_serial_raw: Option<String>,
   pub device_function: Option<u8>,
+  pub start_register: Option<u16>,
   pub register_byte_count: Option<u8>,
+  pub registers: Option<Vec<u16>>,
   pub crc_valid: Option<bool>,
   pub detected_inverter: Option<DetectedInverterInfo>,
 }
@@ -229,7 +231,9 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
 
   let mut inverter_serial_raw = None;
   let mut device_function = None;
+  let mut start_register_out = None;
   let mut register_byte_count = None;
+  let mut registers_out = None;
   let mut crc_valid = None;
   let mut detected_inverter = None;
 
@@ -240,6 +244,7 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
       device_function = Some(inner[1]);
       inverter_serial_raw = Some(String::from_utf8_lossy(&inner[2..12]).to_string());
       let start_register = u16::from_le_bytes([inner[12], inner[13]]);
+      start_register_out = Some(start_register);
       let byte_count = inner[14];
       register_byte_count = Some(byte_count);
 
@@ -251,8 +256,7 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
 
       let reg_bytes_end = 15 + usize::from(byte_count);
       if is_crc_ok
-        && inner[1] == DEVICE_FUNC_READ_HOLD
-        && start_register == 0
+        && (inner[1] == DEVICE_FUNC_READ_HOLD || inner[1] == DEVICE_FUNC_READ_INPUT)
         && reg_bytes_end <= inner.len() - 2
         && byte_count.is_multiple_of(2)
       {
@@ -262,7 +266,10 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
           .iter()
           .map(|&c| u16::from_le_bytes(c))
           .collect();
-        detected_inverter = decode_inverter_info_from_hold_regs(&regs);
+        if inner[1] == DEVICE_FUNC_READ_HOLD && start_register == 0 {
+          detected_inverter = decode_inverter_info_from_hold_regs(&regs);
+        }
+        registers_out = Some(regs);
       }
     }
   }
@@ -275,7 +282,9 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
     dongle_serial_raw,
     inverter_serial_raw,
     device_function,
+    start_register: start_register_out,
     register_byte_count,
+    registers: registers_out,
     crc_valid,
     detected_inverter,
   })
