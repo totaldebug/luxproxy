@@ -1,0 +1,43 @@
+name: LuxPower Encrypted Dongle Diagnostics
+version: "0.1.0"
+slug: luxproxy_diag
+description: Read-only diagnostic tool to test local TLS-PSK connectivity to encrypted LuxPower dongles (E-WIFI ENC / E-LAN ENC).
+arch:
+  - aarch64
+  - amd64
+  - armv7
+startup: once
+boot: manual
+host_network: true
+map:
+  - share:rw
+options:
+  dongle_host: "192.168.1.50"
+  dongle_port: 8000
+  dongle_serial: ""
+  inverter_serial: "0000000000"
+  dongle_type: "E-WIFI ENC"
+  inverter_model: "Unknown"
+  firmware_version: "Unknown"
+  psk_identity: ""
+  psk_hex: ""
+  psk_salt: ""
+  psk_hash_alg: "sha256"
+  psk_concat_order: "sn+salt"
+  cipher_suite: ""
+  idle_secs: 10
+schema:
+  dongle_host: str
+  dongle_port: port
+  dongle_serial: str
+  inverter_serial: str?
+  dongle_type: str
+  inverter_model: str?
+  firmware_version: str?
+  psk_identity: str?
+  psk_hex: password?
+  psk_salt: password?
+  psk_hash_alg: list(sha256|sha1|md5|sha512|hmac-sha256)?
+  psk_concat_order: list(sn+salt|salt+sn)?
+  cipher_suite: str?
+  idle_secs: int(0,60)?

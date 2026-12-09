@@ -1,0 +1,30 @@
+[package]
+name = "luxproxy-diag"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only diagnostic tool to test local TLS-PSK connectivity to encrypted LuxPower dongles"
+license = "MIT"
+
+[[bin]]
+name = "luxproxy-diag"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+console = "0.15"
+dialoguer = "0.11"
+hex = "0.4"
+hmac = "0.12"
+md-5 = "0.10"
+openssl = { version = "0.10", features = ["vendored"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+sha2 = "0.10"
+urlencoding = "2.1"
+
+[profile.release]
+strip = true
+lto = true
+opt-level = "z"
