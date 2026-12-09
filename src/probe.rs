@@ -7,8 +7,8 @@ use openssl::ssl::{SslConnector, SslMethod, SslVersion};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-  build_read_registers_frame, parse_dataframe, ParsedDataFrame, DEVICE_FUNC_READ_HOLD,
-  DEVICE_FUNC_READ_INPUT,
+  build_read_registers_frame, parse_dataframe, DetectedInverterInfo, ParsedDataFrame,
+  DEVICE_FUNC_READ_HOLD, DEVICE_FUNC_READ_INPUT,
 };
 use crate::psk::{PskCredentials, PskSource};
 use crate::redact::Redactor;
@@ -75,6 +75,7 @@ pub struct RedactedFrameSummary {
   pub device_function: Option<u8>,
   pub register_byte_count: Option<u8>,
   pub crc_valid: Option<bool>,
+  pub detected_inverter: Option<DetectedInverterInfo>,
 }
 
 impl RedactedFrameSummary {
@@ -96,6 +97,7 @@ impl RedactedFrameSummary {
       device_function: frame.device_function,
       register_byte_count: frame.register_byte_count,
       crc_valid: frame.crc_valid,
+      detected_inverter: frame.detected_inverter.clone(),
     }
   }
 }
@@ -155,6 +157,25 @@ pub struct DiagnosticOutcome {
   pub stability: StabilityProbeResult,
   pub proxy_feasible: String,
   pub logs: Vec<LogEntry>,
+}
+
+impl DiagnosticOutcome {
+  /// Return the first auto-detected inverter model & firmware info parsed from
+  /// either the TLS-PSK hold-register response or the plain-TCP hold-register response.
+  pub fn detected_inverter(&self) -> Option<&DetectedInverterInfo> {
+    self
+      .inner_exchanges
+      .iter()
+      .filter_map(|e| e.parsed_frame.as_ref())
+      .find_map(|f| f.detected_inverter.as_ref())
+      .or_else(|| {
+        self
+          .plain_protocol
+          .parsed_frame
+          .as_ref()
+          .and_then(|f| f.detected_inverter.as_ref())
+      })
+  }
 }
 
 struct Logger<'a> {

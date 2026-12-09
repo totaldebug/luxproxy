@@ -418,32 +418,34 @@ fn run() -> Result<(), String> {
 
   let inverter_sn = match &cli.inverter_sn {
     Some(v) if !v.trim().is_empty() => v.trim().to_string(),
-    _ if cli.non_interactive => "0000000000".to_string(),
+    _ if cli.non_interactive => dongle_sn.clone(),
     _ => Input::<String>::new()
-      .with_prompt("Inverter Serial Number (optional - press Enter to use broadcast 0000000000)")
-      .default("0000000000".to_string())
+      .with_prompt("Inverter Serial Number (optional - press Enter to use dongle serial)")
+      .default(dongle_sn.clone())
       .interact_text()
       .map_err(|e| format!("prompt error: {e}"))?
       .trim()
       .to_string(),
   };
 
-  let inverter_model = match &cli.inverter_model {
+  let mut inverter_model = match &cli.inverter_model {
     Some(v) => v.clone(),
-    None if cli.non_interactive => "Not specified".to_string(),
+    None if cli.non_interactive => "Auto-detect".to_string(),
     None => Input::<String>::new()
-      .with_prompt("Inverter brand & model (e.g. LuxPower SNA 5000, EG4 6000XP)")
-      .default("Unknown".to_string())
+      .with_prompt(
+        "Inverter brand & model (e.g. LuxPower SNA 5000, EG4 6000XP - press Enter to auto-detect)",
+      )
+      .default("Auto-detect".to_string())
       .interact_text()
       .map_err(|e| format!("prompt error: {e}"))?,
   };
 
-  let firmware_version = match &cli.firmware {
+  let mut firmware_version = match &cli.firmware {
     Some(v) => v.clone(),
-    None if cli.non_interactive => "Not specified".to_string(),
+    None if cli.non_interactive => "Auto-detect".to_string(),
     None => Input::<String>::new()
-      .with_prompt("Dongle / inverter firmware version (optional, press Enter if unsure)")
-      .default("Unknown".to_string())
+      .with_prompt("Dongle / inverter firmware version (optional - press Enter to auto-detect)")
+      .default("Auto-detect".to_string())
       .interact_text()
       .map_err(|e| format!("prompt error: {e}"))?,
   };
@@ -474,6 +476,50 @@ fn run() -> Result<(), String> {
   };
 
   let outcome = run_diagnostics(&probe_config, &mut redactor, print_log_event);
+
+  let is_unspecified = |s: &str| {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.is_empty() || lower == "unknown" || lower == "auto-detect" || lower == "not specified"
+  };
+  if let Some(detected) = outcome.detected_inverter() {
+    if is_unspecified(&inverter_model) {
+      inverter_model = format!("{} (auto-detected)", detected.model_guess);
+      println!(
+        "  {} [DETECT] Auto-detected inverter model: {}",
+        style("[OK]  ").green().bold(),
+        inverter_model
+      );
+    }
+    if is_unspecified(&firmware_version) {
+      firmware_version = format!("{} (auto-detected)", detected.firmware_version);
+      println!(
+        "  {} [DETECT] Auto-detected inverter firmware: {}",
+        style("[OK]  ").green().bold(),
+        firmware_version
+      );
+    }
+  } else {
+    if is_unspecified(&inverter_model) {
+      inverter_model = "Unknown (could not auto-detect)".to_string();
+    }
+    if is_unspecified(&firmware_version) {
+      firmware_version = "Unknown (could not auto-detect)".to_string();
+    }
+  }
+
+  let detected_inv_serial_redacted = outcome
+    .inner_exchanges
+    .iter()
+    .filter_map(|e| e.parsed_frame.as_ref())
+    .find_map(|f| f.inverter_serial_redacted.clone())
+    .or_else(|| {
+      outcome
+        .plain_protocol
+        .parsed_frame
+        .as_ref()
+        .and_then(|f| f.inverter_serial_redacted.clone())
+    })
+    .unwrap_or_else(|| Redactor::redact_serial(&inverter_sn));
 
   // Stage 3: Quick user observation & report generation
   print_stage_header(3, 4, "Cloud Check & Redacted Report Generation");
@@ -508,7 +554,7 @@ fn run() -> Result<(), String> {
     host_redacted: Redactor::redact_ip(&host),
     port: cli.port,
     dongle_serial_redacted: Redactor::redact_serial(&dongle_sn),
-    inverter_serial_redacted: Redactor::redact_serial(&inverter_sn),
+    inverter_serial_redacted: detected_inv_serial_redacted,
     cloud_stayed_online,
     user_notes,
   };

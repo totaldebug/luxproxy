@@ -112,6 +112,69 @@ pub fn build_read_registers_response(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DetectedInverterInfo {
+  pub firmware_version: String,
+  pub firmware_prefix: String,
+  pub model_guess: String,
+  pub hold_model_hex: String,
+}
+
+fn is_printable_ascii(b: u8) -> bool {
+  (0x20..=0x7E).contains(&b)
+}
+
+/// Decode LuxPower Hold Registers 0..40 (when at least 11 registers are present)
+/// to auto-detect the inverter firmware version and hardware family.
+pub fn decode_inverter_info_from_hold_regs(regs: &[u16]) -> Option<DetectedInverterInfo> {
+  if regs.len() < 11 {
+    return None;
+  }
+
+  let r7 = regs[7].to_le_bytes();
+  let r8 = regs[8].to_le_bytes();
+  let r9 = regs[9].to_le_bytes();
+  let r10 = regs[10].to_le_bytes();
+
+  let prefix_bytes = [r7[0], r7[1], r8[0], r8[1]];
+  if !prefix_bytes.iter().all(|&b| is_printable_ascii(b)) {
+    return None;
+  }
+  let firmware_prefix = String::from_utf8_lossy(&prefix_bytes).trim().to_string();
+  if firmware_prefix.is_empty() {
+    return None;
+  }
+
+  // Standard LuxPower firmware code format: <4-char prefix>-<reg9_lo><reg9_hi><reg10_lo><reg10_hi>
+  let firmware_version = if r10[0] == 0 && r10[1] == 0 {
+    format!("{firmware_prefix}-{:02X}{:02X}", r9[0], r9[1])
+  } else {
+    format!(
+      "{firmware_prefix}-{:02X}{:02X} (sub {:02X}{:02X})",
+      r9[0], r9[1], r10[0], r10[1]
+    )
+  };
+
+  let hold_model_hex = format!("0x{:04X}{:04X}", regs[1], regs[0]);
+  let family = match firmware_prefix.to_ascii_uppercase().as_str() {
+    "FAAB" => "LuxPower LXP / EG4 18Kpv / Hybrid (12K-18K)",
+    "BAAB" => "LuxPower LXP-LB / Hybrid (Low Voltage)",
+    "CBAA" | "CEAA" | "CFAA" => "LuxPower SNA / EG4 6000XP (Off-Grid)",
+    "EAAB" => "LuxPower LXP-ACS (AC Coupled)",
+    "IAAB" => "LuxPower LXP-LB-EU / Hybrid",
+    "AAAB" => "LuxPower LXP-3-6K Hybrid",
+    _ => "LuxPower-compatible inverter",
+  };
+  let model_guess = format!("{family} [fw:{firmware_prefix}, model:{hold_model_hex}]");
+
+  Some(DetectedInverterInfo {
+    firmware_version,
+    firmware_prefix,
+    model_guess,
+    hold_model_hex,
+  })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ParsedDataFrame {
   pub protocol_version: u16,
   pub frame_length: u16,
@@ -122,6 +185,7 @@ pub struct ParsedDataFrame {
   pub device_function: Option<u8>,
   pub register_byte_count: Option<u8>,
   pub crc_valid: Option<bool>,
+  pub detected_inverter: Option<DetectedInverterInfo>,
 }
 
 pub fn tcp_function_name(func: u8) -> &'static str {
@@ -167,6 +231,7 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
   let mut device_function = None;
   let mut register_byte_count = None;
   let mut crc_valid = None;
+  let mut detected_inverter = None;
 
   if tcp_function == TCP_FUNC_TRANSLATED_DATA && expected_total >= 20 {
     let data_len = usize::from(u16::from_le_bytes([buf[18], buf[19]]));
@@ -174,12 +239,31 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
       let inner = &buf[20..20 + data_len];
       device_function = Some(inner[1]);
       inverter_serial_raw = Some(String::from_utf8_lossy(&inner[2..12]).to_string());
-      register_byte_count = Some(inner[14]);
+      let start_register = u16::from_le_bytes([inner[12], inner[13]]);
+      let byte_count = inner[14];
+      register_byte_count = Some(byte_count);
 
       let payload_without_crc = &inner[..inner.len() - 2];
       let recv_crc = u16::from_le_bytes([inner[inner.len() - 2], inner[inner.len() - 1]]);
       let calc_crc = modbus_crc16(payload_without_crc);
-      crc_valid = Some(recv_crc == calc_crc);
+      let is_crc_ok = recv_crc == calc_crc;
+      crc_valid = Some(is_crc_ok);
+
+      let reg_bytes_end = 15 + usize::from(byte_count);
+      if is_crc_ok
+        && inner[1] == DEVICE_FUNC_READ_HOLD
+        && start_register == 0
+        && reg_bytes_end <= inner.len() - 2
+        && byte_count.is_multiple_of(2)
+      {
+        let regs: Vec<u16> = inner[15..reg_bytes_end]
+          .as_chunks::<2>()
+          .0
+          .iter()
+          .map(|&c| u16::from_le_bytes(c))
+          .collect();
+        detected_inverter = decode_inverter_info_from_hold_regs(&regs);
+      }
     }
   }
 
@@ -193,5 +277,6 @@ pub fn parse_dataframe(buf: &[u8]) -> Result<ParsedDataFrame, String> {
     device_function,
     register_byte_count,
     crc_valid,
+    detected_inverter,
   })
 }

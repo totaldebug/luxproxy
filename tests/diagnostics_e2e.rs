@@ -8,8 +8,8 @@ use openssl::ssl::{SslAcceptor, SslMethod, SslVersion};
 
 use luxproxy_diag::probe::{run_diagnostics, ProbeConfig};
 use luxproxy_diag::protocol::{
-  build_read_registers_frame, build_read_registers_response, modbus_crc16, parse_dataframe,
-  DEVICE_FUNC_READ_HOLD, DEVICE_FUNC_READ_INPUT,
+  build_read_registers_frame, build_read_registers_response, decode_inverter_info_from_hold_regs,
+  modbus_crc16, parse_dataframe, DEVICE_FUNC_READ_HOLD, DEVICE_FUNC_READ_INPUT,
 };
 use luxproxy_diag::psk::{
   derive_psk, parse_psk_hex, ConcatOrder, HashAlgorithm, PskCredentials, PskSource,
@@ -21,6 +21,35 @@ use luxproxy_diag::report::{build_github_issue_url, DiagnosticReport, HardwareDe
 fn modbus_crc16_matches_standard_vector() {
   // Standard Modbus RTU CRC-16 check value for ASCII "123456789" is 0x4B37
   assert_eq!(modbus_crc16(b"123456789"), 0x4B37);
+}
+
+#[test]
+fn hold_registers_auto_detect_firmware_and_model() {
+  // Build 12 hold registers with firmware prefix "cBAA" (reg 7..8), version 0x1A1B (reg 9), sub 0x0102 (reg 10)
+  let mut regs = vec![0u16; 12];
+  regs[0] = 0x1234;
+  regs[1] = 0x0056;
+  regs[7] = u16::from_le_bytes(*b"cB");
+  regs[8] = u16::from_le_bytes(*b"AA");
+  regs[9] = u16::from_le_bytes([0x1A, 0x1B]);
+  regs[10] = u16::from_le_bytes([0x01, 0x02]);
+
+  let info = decode_inverter_info_from_hold_regs(&regs).expect("should detect inverter info");
+  assert_eq!(info.firmware_prefix, "cBAA");
+  assert_eq!(info.firmware_version, "cBAA-1A1B (sub 0102)");
+  assert!(info.model_guess.contains("SNA"));
+  assert_eq!(info.hold_model_hex, "0x00561234");
+
+  let resp = build_read_registers_response(
+    2,
+    "BA12345678",
+    "INV0011223",
+    DEVICE_FUNC_READ_HOLD,
+    0,
+    &regs,
+  );
+  let parsed = parse_dataframe(&resp).expect("should parse frame");
+  assert_eq!(parsed.detected_inverter, Some(info));
 }
 
 #[test]
