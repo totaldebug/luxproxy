@@ -4,4 +4,4 @@ luxproxy-report-*.md
 luxproxy-report-*.json
 .env
 .env.local
-docs/
+.private/
