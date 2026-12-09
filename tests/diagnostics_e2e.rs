@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use openssl::ssl::{SslAcceptor, SslMethod, SslVersion};
 
-use luxproxy_diag::probe::{parse_dongle_http_body, run_diagnostics, ProbeConfig};
+use luxproxy_diag::probe::{run_diagnostics, ProbeConfig};
 use luxproxy_diag::protocol::{
   build_read_registers_frame, build_read_registers_response, decode_inverter_info_from_hold_regs,
   modbus_crc16, parse_dataframe, DEVICE_FUNC_READ_HOLD, DEVICE_FUNC_READ_INPUT,
@@ -160,28 +160,6 @@ fn redactor_masks_serials_ips_and_hex_dumps() {
   assert!(!scrubbed.contains("aabbccdd"));
   assert!(!scrubbed.contains("95:F8:0E"));
   assert!(scrubbed.contains("84:9D:C2:**:**:**"));
-}
-
-#[test]
-fn dongle_http_parser_extracts_emw1290_metadata() {
-  let html = r#"
-    <table>
-      <tr><td>Module Name</td><td>EMW1290</td></tr>
-      <tr><td>MAC</td><td>84:9D:C2:95:F8:0E</td></tr>
-      <tr><td>SDK Version</td><td>MX1290002.032.002</td></tr>
-      <tr><td>Software Version</td><td>ATV1.20@MX1290</td></tr>
-      <tr><td>Web Version</td><td>web_V1.0.0</td></tr>
-    </table>
-  "#;
-  let info = parse_dongle_http_body(html);
-  assert_eq!(info.module_name.as_deref(), Some("EMW1290"));
-  assert_eq!(info.sdk_version.as_deref(), Some("MX1290002.032.002"));
-  assert_eq!(info.software_version.as_deref(), Some("ATV1.20@MX1290"));
-  assert_eq!(info.web_version.as_deref(), Some("web_V1.0.0"));
-  assert_eq!(
-    info.summary_string().as_deref(),
-    Some("EMW1290 / SW ATV1.20@MX1290 / SDK MX1290002.032.002 / Web web_V1.0.0")
-  );
 }
 
 #[test]

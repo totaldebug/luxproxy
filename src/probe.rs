@@ -158,34 +158,7 @@ pub struct DongleHttpInfo {
   pub auth_required: bool,
   pub server_header: Option<String>,
   pub auth_realm: Option<String>,
-  pub module_name: Option<String>,
-  pub sdk_version: Option<String>,
-  pub software_version: Option<String>,
-  pub web_version: Option<String>,
   pub notes: String,
-}
-
-impl DongleHttpInfo {
-  pub fn summary_string(&self) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(m) = &self.module_name {
-      parts.push(m.clone());
-    }
-    if let Some(sw) = &self.software_version {
-      parts.push(format!("SW {sw}"));
-    }
-    if let Some(sdk) = &self.sdk_version {
-      parts.push(format!("SDK {sdk}"));
-    }
-    if let Some(web) = &self.web_version {
-      parts.push(format!("Web {web}"));
-    }
-    if parts.is_empty() {
-      None
-    } else {
-      Some(parts.join(" / "))
-    }
-  }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -393,129 +366,6 @@ fn exchange_dataframe<S: Read + Write>(
   }
 }
 
-/// Strip HTML tags into newline-separated tokens so label/value pairs can be extracted
-/// from either HTML tables or plain text.
-fn strip_html_to_tokens(body: &str) -> Vec<String> {
-  let mut tokens = Vec::new();
-  let mut current = String::new();
-  let mut in_tag = false;
-  for ch in body.chars() {
-    match ch {
-      '<' => {
-        if !current.trim().is_empty() {
-          tokens.push(current.trim().to_string());
-          current.clear();
-        }
-        in_tag = true;
-      }
-      '>' => {
-        in_tag = false;
-      }
-      '\n' | '\r' if !in_tag => {
-        if !current.trim().is_empty() {
-          tokens.push(current.trim().to_string());
-          current.clear();
-        }
-      }
-      _ if !in_tag => current.push(ch),
-      _ => {}
-    }
-  }
-  if !current.trim().is_empty() {
-    tokens.push(current.trim().to_string());
-  }
-  tokens
-}
-
-fn find_label_value(tokens: &[String], labels: &[&str]) -> Option<String> {
-  for (i, tok) in tokens.iter().enumerate() {
-    let lower = tok.to_ascii_lowercase();
-    for &label in labels {
-      // Case 1: "Label: Value" in a single token
-      if let Some(rest) = lower.strip_prefix(label) {
-        let rest_orig = &tok[label.len()..];
-        let cleaned = rest_orig.trim_start_matches([':', '=', ' ', '\t']).trim();
-        if !cleaned.is_empty() && !rest.starts_with(char::is_alphanumeric) {
-          return Some(cleaned.to_string());
-        }
-      }
-      // Case 2: label in token i, value in token i + 1 (e.g. HTML <td>Label</td><td>Value</td>)
-      let trimmed_label = lower.trim_end_matches([':', ' ']);
-      if trimmed_label == label {
-        if let Some(next) = tokens.get(i + 1) {
-          let val = next.trim();
-          if !val.is_empty() && val.len() <= 80 {
-            return Some(val.to_string());
-          }
-        }
-      }
-    }
-  }
-  None
-}
-
-/// Parse dongle hardware/firmware metadata from a dongle HTTP response body.
-pub fn parse_dongle_http_body(body: &str) -> DongleHttpInfo {
-  let tokens = strip_html_to_tokens(body);
-  let module_name = find_label_value(&tokens, &["module name", "module_name", "module"]);
-  let sdk_version = find_label_value(&tokens, &["sdk version", "sdk_version", "sdk"]);
-  let software_version = find_label_value(
-    &tokens,
-    &[
-      "software version",
-      "firmware version",
-      "sw version",
-      "fw version",
-    ],
-  );
-  let web_version = find_label_value(&tokens, &["web version", "web_version"]);
-
-  let notes = if module_name.is_some()
-    || sdk_version.is_some()
-    || software_version.is_some()
-    || web_version.is_some()
-  {
-    "Parsed dongle metadata from HTTP web interface.".to_string()
-  } else {
-    "HTTP port 80 responded, but no recognised dongle version fields were found.".to_string()
-  };
-
-  DongleHttpInfo {
-    http_reachable: true,
-    auth_required: false,
-    server_header: None,
-    auth_realm: None,
-    module_name,
-    sdk_version,
-    software_version,
-    web_version,
-    notes,
-  }
-}
-
-fn base64_encode(input: &[u8]) -> String {
-  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-  for chunk in input.chunks(3) {
-    let b0 = chunk[0];
-    let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
-    let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
-    out.push(TABLE[(b0 >> 2) as usize] as char);
-    out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-    if chunk.len() > 1 {
-      out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
-    } else {
-      out.push('=');
-    }
-    if chunk.len() > 2 {
-      out.push(TABLE[(b2 & 0x3F) as usize] as char);
-    } else {
-      out.push('=');
-    }
-  }
-  out
-}
-
 fn extract_http_header(headers: &str, name_lower: &str) -> Option<String> {
   for line in headers.lines().skip(1) {
     if let Some((k, v)) = line.split_once(':') {
@@ -538,43 +388,38 @@ fn extract_realm(www_auth: &str) -> Option<String> {
   }
 }
 
-fn http_get_text(
-  host: &str,
-  path: &str,
-  timeout: Duration,
-  basic_auth: Option<(&str, &str)>,
-) -> Result<(u16, Option<String>, Option<String>, String), String> {
-  let (mut stream, _) = connect_tcp(host, 80, timeout)?;
+/// Passively check whether the dongle exposes an HTTP web UI on port 80 and capture
+/// non-sensitive headers (`Server`, `WWW-Authenticate` realm).
+pub fn probe_dongle_http_banner(host: &str) -> DongleHttpInfo {
+  let timeout = Duration::from_secs(2);
+  let Ok((mut stream, _)) = connect_tcp(host, 80, timeout) else {
+    return DongleHttpInfo {
+      http_reachable: false,
+      auth_required: false,
+      server_header: None,
+      auth_realm: None,
+      notes: "Dongle web interface (port 80) not reachable.".to_string(),
+    };
+  };
   let _ = stream.set_read_timeout(Some(timeout));
   let _ = stream.set_write_timeout(Some(timeout));
-  let auth_header = match basic_auth {
-    Some((user, pass)) => {
-      let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
-      format!("Authorization: Basic {encoded}\r\n")
-    }
-    None => String::new(),
-  };
-  let req =
-    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth_header}Connection: close\r\n\r\n");
-  stream
-    .write_all(req.as_bytes())
-    .map_err(|e| format!("HTTP write failed: {e}"))?;
+  let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+  if stream.write_all(req.as_bytes()).is_err() {
+    return DongleHttpInfo {
+      http_reachable: true,
+      auth_required: false,
+      server_header: None,
+      auth_realm: None,
+      notes: "Dongle web interface (port 80) accepted TCP but closed during HTTP request."
+        .to_string(),
+    };
+  }
   let _ = stream.flush();
 
-  let mut resp = Vec::new();
-  let mut chunk = [0u8; 2048];
-  while resp.len() < 32_768 {
-    match stream.read(&mut chunk) {
-      Ok(0) => break,
-      Ok(n) => resp.extend_from_slice(&chunk[..n]),
-      Err(_) => break,
-    }
-  }
-  let text = String::from_utf8_lossy(&resp).to_string();
-  let (headers, body) = text
-    .split_once("\r\n\r\n")
-    .map(|(h, b)| (h, b.to_string()))
-    .unwrap_or((text.as_str(), String::new()));
+  let mut buf = [0u8; 2048];
+  let n = stream.read(&mut buf).unwrap_or(0);
+  let text = String::from_utf8_lossy(&buf[..n]);
+  let headers = text.split("\r\n\r\n").next().unwrap_or(&text);
   let status_code = headers
     .lines()
     .next()
@@ -583,77 +428,21 @@ fn http_get_text(
     .unwrap_or(0);
   let server_header = extract_http_header(headers, "server");
   let auth_realm = extract_http_header(headers, "www-authenticate").and_then(|v| extract_realm(&v));
-  Ok((status_code, server_header, auth_realm, body))
-}
+  let auth_required = status_code == 401 || status_code == 403;
 
-/// Probe the dongle's HTTP web interface on port 80 (HTTP/1.1) with optional Basic Auth.
-pub fn probe_dongle_http(host: &str, basic_auth: Option<(&str, &str)>) -> DongleHttpInfo {
-  let timeout = Duration::from_secs(2);
-  let paths = ["/", "/status.html", "/sysinfo.html", "/system.html"];
-  let mut saw_reachable = false;
-  let mut saw_auth = false;
-  let mut last_server = None;
-  let mut last_realm = None;
-
-  for path in paths {
-    match http_get_text(host, path, timeout, basic_auth) {
-      Ok((status, server, realm, body)) => {
-        saw_reachable = true;
-        if server.is_some() {
-          last_server = server;
-        }
-        if realm.is_some() {
-          last_realm = realm;
-        }
-        if status == 401 || status == 403 {
-          saw_auth = true;
-          continue;
-        }
-        if (200..300).contains(&status) {
-          let mut parsed = parse_dongle_http_body(&body);
-          parsed.server_header = last_server.clone();
-          parsed.auth_realm = last_realm.clone();
-          if parsed.summary_string().is_some() {
-            return parsed;
-          }
-        }
-      }
-      Err(_) if !saw_reachable => {
-        return DongleHttpInfo {
-          http_reachable: false,
-          auth_required: false,
-          server_header: None,
-          auth_realm: None,
-          module_name: None,
-          sdk_version: None,
-          software_version: None,
-          web_version: None,
-          notes: "Dongle HTTP web interface (port 80) not reachable.".to_string(),
-        };
-      }
-      Err(_) => continue,
-    }
-  }
-
-  let realm_note = last_realm
+  let realm_note = auth_realm
     .as_deref()
-    .map(|r| format!(" (realm=\"{r}\")"))
+    .map(|r| format!(", realm=\"{r}\""))
     .unwrap_or_default();
+  let notes =
+    format!("Dongle web interface (port 80) is reachable (HTTP {status_code}{realm_note}).");
+
   DongleHttpInfo {
-    http_reachable: saw_reachable,
-    auth_required: saw_auth,
-    server_header: last_server,
-    auth_realm: last_realm,
-    module_name: None,
-    sdk_version: None,
-    software_version: None,
-    web_version: None,
-    notes: if saw_auth {
-      format!("Dongle HTTP web interface (port 80) requires login (HTTP 401/403){realm_note}.")
-    } else {
-      "Dongle HTTP web interface (port 80) responded, but version fields were not found."
-        .to_string()
-    },
+    http_reachable: true,
+    auth_required,
+    server_header,
+    auth_realm,
+    notes,
   }
 }
 
@@ -747,21 +536,12 @@ where
     }
   };
 
-  // Optional read-only HTTP check on port 80 for dongle module/firmware metadata
+  // Optional passive HTTP check on port 80 to see if the dongle web interface is reachable
   let dongle_http = if config.host == "127.0.0.1" || config.host == "::1" {
     None
   } else {
-    logger.log(
-      "DONGLE",
-      "INFO",
-      "Checking dongle web interface (port 80) for module and firmware version...",
-    );
-    let info = probe_dongle_http(&config.host, None);
-    if let Some(summary) = info.summary_string() {
-      logger.log("DONGLE", "OK", format!("Detected dongle info: {summary}."));
-    } else {
-      logger.log("DONGLE", "INFO", info.notes.clone());
-    }
+    let info = probe_dongle_http_banner(&config.host);
+    logger.log("DONGLE", "INFO", info.notes.clone());
     Some(info)
   };
 

@@ -7,7 +7,7 @@ use clap::Parser;
 use console::style;
 use dialoguer::{Confirm, Input, Password, Select};
 
-use luxproxy_diag::probe::{probe_dongle_http, run_diagnostics, LogEntry, ProbeConfig};
+use luxproxy_diag::probe::{run_diagnostics, LogEntry, ProbeConfig};
 use luxproxy_diag::psk::{
   compile_time_cipher_suite, compile_time_github_repo, derive_psk, has_compile_time_psk_defaults,
   parse_psk_hex, try_compile_time_credentials, ConcatOrder, HashAlgorithm, PskCredentials,
@@ -454,17 +454,7 @@ fn run() -> Result<(), String> {
       .map_err(|e| format!("prompt error: {e}"))?,
   };
 
-  let mut dongle_firmware = match &cli.dongle_firmware {
-    Some(v) => v.clone(),
-    None if cli.non_interactive => "Auto-detect".to_string(),
-    None => Input::<String>::new()
-      .with_prompt(
-        "Dongle module / firmware version (optional - press Enter to auto-detect from port 80)",
-      )
-      .default("Auto-detect".to_string())
-      .interact_text()
-      .map_err(|e| format!("prompt error: {e}"))?,
-  };
+  let mut dongle_firmware = cli.dongle_firmware.clone().unwrap_or_default();
 
   let psk = resolve_psk_interactive(&cli, &dongle_sn, &mut redactor)?;
 
@@ -491,7 +481,7 @@ fn run() -> Result<(), String> {
     skip_idle_test: cli.skip_idle_test,
   };
 
-  let mut outcome = run_diagnostics(&probe_config, &mut redactor, print_log_event);
+  let outcome = run_diagnostics(&probe_config, &mut redactor, print_log_event);
 
   let is_unspecified = |s: &str| {
     let lower = s.trim().to_ascii_lowercase();
@@ -524,73 +514,57 @@ fn run() -> Result<(), String> {
   }
 
   if is_unspecified(&dongle_firmware) {
-    // If port 80 requires Basic Auth, offer to log in interactively to fetch dongle firmware.
-    let needs_web_auth = outcome
-      .dongle_http
-      .as_ref()
-      .map(|d| d.auth_required && d.summary_string().is_none())
-      .unwrap_or(false);
-    if needs_web_auth && !cli.non_interactive {
-      let realm_label = outcome
+    if !cli.non_interactive {
+      let web_url = format!("http://{host}");
+      println!();
+      println!(
+        "  {} Dongle module & firmware versions (e.g. EMW1290 / ATV1.20@MX1290) can usually",
+        style("[TIP]").cyan().bold()
+      );
+      println!("  be found in your dongle's web interface at: {web_url}");
+      let web_reachable = outcome
+        .dongle_http
+        .as_ref()
+        .map(|d| d.http_reachable)
+        .unwrap_or(false);
+      if web_reachable {
+        let open_web = Confirm::new()
+          .with_prompt(format!(
+            "Open {web_url} in your browser so you can check the dongle version?"
+          ))
+          .default(false)
+          .interact()
+          .map_err(|e| format!("prompt error: {e}"))?;
+        if open_web {
+          if let Err(e) = open_url_in_browser(&web_url) {
+            println!(
+              "  {} Could not open browser automatically ({e}). Open {web_url} manually.",
+              style("[WARN]").yellow().bold()
+            );
+          }
+        }
+      }
+      dongle_firmware = Input::<String>::new()
+        .with_prompt(
+          "Dongle module / firmware version (e.g. EMW1290, ATV1.20@MX1290 - press Enter if unknown)",
+        )
+        .default("Unknown".to_string())
+        .interact_text()
+        .map_err(|e| format!("prompt error: {e}"))?;
+    } else {
+      dongle_firmware = "Unknown".to_string();
+    }
+
+    if is_unspecified(&dongle_firmware) {
+      if let Some(realm) = outcome
         .dongle_http
         .as_ref()
         .and_then(|d| d.auth_realm.as_deref())
-        .map(|r| format!(" (realm=\"{r}\")"))
-        .unwrap_or_default();
-      let try_login = Confirm::new()
-        .with_prompt(format!(
-          "Dongle web portal on port 80{realm_label} requires a login. Enter credentials to auto-detect dongle firmware?"
-        ))
-        .default(false)
-        .interact()
-        .map_err(|e| format!("prompt error: {e}"))?;
-      if try_login {
-        let user: String = Input::new()
-          .with_prompt("Dongle web UI username")
-          .default("admin".to_string())
-          .interact_text()
-          .map_err(|e| format!("prompt error: {e}"))?;
-        let pass: String = Password::new()
-          .with_prompt("Dongle web UI password (input hidden, never saved)")
-          .interact()
-          .map_err(|e| format!("prompt error: {e}"))?;
-        redactor.add_secret_text(&pass);
-        let auth_info = probe_dongle_http(&host, Some((user.trim(), pass.as_str())));
-        if let Some(summary) = auth_info.summary_string() {
-          println!(
-            "  {} [DONGLE] Authenticated and detected dongle info: {summary}.",
-            style("[OK]  ").green().bold()
-          );
-        } else {
-          println!(
-            "  {} [DONGLE] {}",
-            style("[WARN]").yellow().bold(),
-            auth_info.notes
-          );
-        }
-        outcome.dongle_http = Some(auth_info);
+      {
+        dongle_firmware = format!("Unknown (web UI realm=\"{realm}\")");
+      } else {
+        dongle_firmware = "Unknown".to_string();
       }
-    }
-
-    if let Some(summary) = outcome
-      .dongle_http
-      .as_ref()
-      .and_then(|d| d.summary_string())
-    {
-      dongle_firmware = format!("{summary} (auto-detected)");
-      println!(
-        "  {} [DETECT] Auto-detected dongle firmware: {}",
-        style("[OK]  ").green().bold(),
-        dongle_firmware
-      );
-    } else if let Some(realm) = outcome
-      .dongle_http
-      .as_ref()
-      .and_then(|d| d.auth_realm.as_deref())
-    {
-      dongle_firmware = format!("Unknown (HTTP port 80 realm=\"{realm}\", login required)");
-    } else {
-      dongle_firmware = "Unknown (could not auto-detect)".to_string();
     }
   }
 
