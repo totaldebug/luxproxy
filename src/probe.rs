@@ -152,9 +152,43 @@ pub struct StabilityProbeResult {
   pub notes: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DongleHttpInfo {
+  pub http_reachable: bool,
+  pub module_name: Option<String>,
+  pub sdk_version: Option<String>,
+  pub software_version: Option<String>,
+  pub web_version: Option<String>,
+  pub notes: String,
+}
+
+impl DongleHttpInfo {
+  pub fn summary_string(&self) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(m) = &self.module_name {
+      parts.push(m.clone());
+    }
+    if let Some(sw) = &self.software_version {
+      parts.push(format!("SW {sw}"));
+    }
+    if let Some(sdk) = &self.sdk_version {
+      parts.push(format!("SDK {sdk}"));
+    }
+    if let Some(web) = &self.web_version {
+      parts.push(format!("Web {web}"));
+    }
+    if parts.is_empty() {
+      None
+    } else {
+      Some(parts.join(" / "))
+    }
+  }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticOutcome {
   pub tcp: TcpProbeResult,
+  pub dongle_http: Option<DongleHttpInfo>,
   pub plain_protocol: PlainProtocolProbeResult,
   pub tls_psk: TlsPskProbeResult,
   pub inner_exchanges: Vec<InnerFrameExchange>,
@@ -356,6 +390,186 @@ fn exchange_dataframe<S: Read + Write>(
   }
 }
 
+/// Strip HTML tags into newline-separated tokens so label/value pairs can be extracted
+/// from either HTML tables or plain text.
+fn strip_html_to_tokens(body: &str) -> Vec<String> {
+  let mut tokens = Vec::new();
+  let mut current = String::new();
+  let mut in_tag = false;
+  for ch in body.chars() {
+    match ch {
+      '<' => {
+        if !current.trim().is_empty() {
+          tokens.push(current.trim().to_string());
+          current.clear();
+        }
+        in_tag = true;
+      }
+      '>' => {
+        in_tag = false;
+      }
+      '\n' | '\r' if !in_tag => {
+        if !current.trim().is_empty() {
+          tokens.push(current.trim().to_string());
+          current.clear();
+        }
+      }
+      _ if !in_tag => current.push(ch),
+      _ => {}
+    }
+  }
+  if !current.trim().is_empty() {
+    tokens.push(current.trim().to_string());
+  }
+  tokens
+}
+
+fn find_label_value(tokens: &[String], labels: &[&str]) -> Option<String> {
+  for (i, tok) in tokens.iter().enumerate() {
+    let lower = tok.to_ascii_lowercase();
+    for &label in labels {
+      // Case 1: "Label: Value" in a single token
+      if let Some(rest) = lower.strip_prefix(label) {
+        let rest_orig = &tok[label.len()..];
+        let cleaned = rest_orig.trim_start_matches([':', '=', ' ', '\t']).trim();
+        if !cleaned.is_empty() && !rest.starts_with(char::is_alphanumeric) {
+          return Some(cleaned.to_string());
+        }
+      }
+      // Case 2: label in token i, value in token i + 1 (e.g. HTML <td>Label</td><td>Value</td>)
+      let trimmed_label = lower.trim_end_matches([':', ' ']);
+      if trimmed_label == label {
+        if let Some(next) = tokens.get(i + 1) {
+          let val = next.trim();
+          if !val.is_empty() && val.len() <= 80 {
+            return Some(val.to_string());
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Parse dongle hardware/firmware metadata from a dongle HTTP response body.
+pub fn parse_dongle_http_body(body: &str) -> DongleHttpInfo {
+  let tokens = strip_html_to_tokens(body);
+  let module_name = find_label_value(&tokens, &["module name", "module_name", "module"]);
+  let sdk_version = find_label_value(&tokens, &["sdk version", "sdk_version", "sdk"]);
+  let software_version = find_label_value(
+    &tokens,
+    &[
+      "software version",
+      "firmware version",
+      "sw version",
+      "fw version",
+    ],
+  );
+  let web_version = find_label_value(&tokens, &["web version", "web_version"]);
+
+  let notes = if module_name.is_some()
+    || sdk_version.is_some()
+    || software_version.is_some()
+    || web_version.is_some()
+  {
+    "Parsed dongle metadata from HTTP web interface.".to_string()
+  } else {
+    "HTTP port 80 responded, but no recognised dongle version fields were found.".to_string()
+  };
+
+  DongleHttpInfo {
+    http_reachable: true,
+    module_name,
+    sdk_version,
+    software_version,
+    web_version,
+    notes,
+  }
+}
+
+fn http_get_text(host: &str, path: &str, timeout: Duration) -> Result<(u16, String), String> {
+  let (mut stream, _) = connect_tcp(host, 80, timeout)?;
+  let _ = stream.set_read_timeout(Some(timeout));
+  let _ = stream.set_write_timeout(Some(timeout));
+  let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+  stream
+    .write_all(req.as_bytes())
+    .map_err(|e| format!("HTTP write failed: {e}"))?;
+  let _ = stream.flush();
+
+  let mut resp = Vec::new();
+  let mut chunk = [0u8; 2048];
+  while resp.len() < 32_768 {
+    match stream.read(&mut chunk) {
+      Ok(0) => break,
+      Ok(n) => resp.extend_from_slice(&chunk[..n]),
+      Err(_) => break,
+    }
+  }
+  let text = String::from_utf8_lossy(&resp).to_string();
+  let status_code = text
+    .lines()
+    .next()
+    .and_then(|line| line.split_whitespace().nth(1))
+    .and_then(|code| code.parse::<u16>().ok())
+    .unwrap_or(0);
+  let body = text
+    .split_once("\r\n\r\n")
+    .map(|(_, b)| b.to_string())
+    .unwrap_or(text);
+  Ok((status_code, body))
+}
+
+fn probe_dongle_http(host: &str) -> DongleHttpInfo {
+  let timeout = Duration::from_secs(2);
+  let paths = ["/", "/status.html", "/sysinfo.html", "/system.html"];
+  let mut saw_reachable = false;
+  let mut saw_auth = false;
+
+  for path in paths {
+    match http_get_text(host, path, timeout) {
+      Ok((status, body)) => {
+        saw_reachable = true;
+        if status == 401 || status == 403 {
+          saw_auth = true;
+          continue;
+        }
+        if (200..300).contains(&status) {
+          let parsed = parse_dongle_http_body(&body);
+          if parsed.summary_string().is_some() {
+            return parsed;
+          }
+        }
+      }
+      Err(_) if !saw_reachable => {
+        return DongleHttpInfo {
+          http_reachable: false,
+          module_name: None,
+          sdk_version: None,
+          software_version: None,
+          web_version: None,
+          notes: "Dongle HTTP web interface (port 80) not reachable.".to_string(),
+        };
+      }
+      Err(_) => continue,
+    }
+  }
+
+  DongleHttpInfo {
+    http_reachable: saw_reachable,
+    module_name: None,
+    sdk_version: None,
+    software_version: None,
+    web_version: None,
+    notes: if saw_auth {
+      "Dongle HTTP web interface (port 80) requires login (HTTP 401/403).".to_string()
+    } else {
+      "Dongle HTTP web interface (port 80) responded, but version fields were not found."
+        .to_string()
+    },
+  }
+}
+
 /// Run the full multi-stage diagnostic sequence against the target dongle.
 pub fn run_diagnostics<F>(
   config: &ProbeConfig,
@@ -408,6 +622,7 @@ where
           latency_ms: None,
           error: Some(err),
         },
+        dongle_http: None,
         plain_protocol: PlainProtocolProbeResult {
           attempted: false,
           received_bytes: 0,
@@ -443,6 +658,24 @@ where
         logs: logger.entries,
       };
     }
+  };
+
+  // Optional read-only HTTP check on port 80 for dongle module/firmware metadata
+  let dongle_http = if config.host == "127.0.0.1" || config.host == "::1" {
+    None
+  } else {
+    logger.log(
+      "DONGLE",
+      "INFO",
+      "Checking dongle web interface (port 80) for module and firmware version...",
+    );
+    let info = probe_dongle_http(&config.host);
+    if let Some(summary) = info.summary_string() {
+      logger.log("DONGLE", "OK", format!("Detected dongle info: {summary}."));
+    } else {
+      logger.log("DONGLE", "INFO", info.notes.clone());
+    }
+    Some(info)
   };
 
   // Stage 2: Plain-TCP LuxPower DataFrame check
@@ -555,6 +788,7 @@ where
     );
     return DiagnosticOutcome {
       tcp,
+      dongle_http,
       plain_protocol,
       tls_psk: TlsPskProbeResult {
         psk_configured: config.psk.is_some(),
@@ -594,6 +828,7 @@ where
     );
     return DiagnosticOutcome {
       tcp,
+      dongle_http,
       plain_protocol,
       tls_psk: TlsPskProbeResult {
         psk_configured: false,
@@ -790,6 +1025,7 @@ where
     );
     return DiagnosticOutcome {
       tcp,
+      dongle_http,
       plain_protocol,
       tls_psk,
       inner_exchanges: Vec::new(),
@@ -991,6 +1227,7 @@ where
 
   DiagnosticOutcome {
     tcp,
+    dongle_http,
     plain_protocol,
     tls_psk,
     inner_exchanges,

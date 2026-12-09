@@ -54,9 +54,13 @@ struct Cli {
   #[arg(long, env = "LUXPROXY_INVERTER_MODEL")]
   inverter_model: Option<String>,
 
-  /// Inverter / dongle firmware version if known
+  /// Inverter firmware version if known
   #[arg(long, env = "LUXPROXY_FIRMWARE")]
   firmware: Option<String>,
+
+  /// Dongle module / software version if known (e.g. EMW1290 / ATV1.20@MX1290)
+  #[arg(long, env = "LUXPROXY_DONGLE_FIRMWARE")]
+  dongle_firmware: Option<String>,
 
   /// TLS-PSK identity string (redacted from output reports)
   #[arg(long, env = "LUXPROXY_PSK_IDENTITY")]
@@ -444,7 +448,19 @@ fn run() -> Result<(), String> {
     Some(v) => v.clone(),
     None if cli.non_interactive => "Auto-detect".to_string(),
     None => Input::<String>::new()
-      .with_prompt("Dongle / inverter firmware version (optional - press Enter to auto-detect)")
+      .with_prompt("Inverter firmware version (optional - press Enter to auto-detect)")
+      .default("Auto-detect".to_string())
+      .interact_text()
+      .map_err(|e| format!("prompt error: {e}"))?,
+  };
+
+  let mut dongle_firmware = match &cli.dongle_firmware {
+    Some(v) => v.clone(),
+    None if cli.non_interactive => "Auto-detect".to_string(),
+    None => Input::<String>::new()
+      .with_prompt(
+        "Dongle module / firmware version (optional - press Enter to auto-detect from port 80)",
+      )
       .default("Auto-detect".to_string())
       .interact_text()
       .map_err(|e| format!("prompt error: {e}"))?,
@@ -507,6 +523,23 @@ fn run() -> Result<(), String> {
     }
   }
 
+  if is_unspecified(&dongle_firmware) {
+    if let Some(summary) = outcome
+      .dongle_http
+      .as_ref()
+      .and_then(|d| d.summary_string())
+    {
+      dongle_firmware = format!("{summary} (auto-detected)");
+      println!(
+        "  {} [DETECT] Auto-detected dongle firmware: {}",
+        style("[OK]  ").green().bold(),
+        dongle_firmware
+      );
+    } else {
+      dongle_firmware = "Unknown (could not auto-detect)".to_string();
+    }
+  }
+
   let detected_inv_serial_redacted = outcome
     .inner_exchanges
     .iter()
@@ -551,6 +584,7 @@ fn run() -> Result<(), String> {
     connection_mode,
     inverter_model,
     firmware_version,
+    dongle_firmware,
     host_redacted: Redactor::redact_ip(&host),
     port: cli.port,
     dongle_serial_redacted: Redactor::redact_serial(&dongle_sn),

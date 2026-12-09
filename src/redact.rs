@@ -159,6 +159,53 @@ impl Redactor {
       out = out.replace(ip, &replacement);
     }
 
+    Self::redact_mac_addresses(&out)
+  }
+
+  /// Mask 6-byte MAC addresses (XX:XX:XX:XX:XX:XX) while keeping the 3-byte vendor OUI.
+  pub fn redact_mac_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
+    if bytes.len() < 17 {
+      return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+      if i + 17 <= bytes.len() && Self::is_mac_at(bytes, i) {
+        let sep = bytes[i + 2] as char;
+        let oui = &input[i..i + 8];
+        out.push_str(&format!("{oui}{sep}**{sep}**{sep}**"));
+        i += 17;
+      } else {
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+      }
+    }
     out
+  }
+
+  fn is_mac_at(bytes: &[u8], start: usize) -> bool {
+    let sep = bytes[start + 2];
+    if sep != b':' && sep != b'-' {
+      return false;
+    }
+    for group in 0..6 {
+      let pos = start + group * 3;
+      if !bytes[pos].is_ascii_hexdigit() || !bytes[pos + 1].is_ascii_hexdigit() {
+        return false;
+      }
+      if group < 5 && bytes[pos + 2] != sep {
+        return false;
+      }
+    }
+    // Avoid matching inside a longer hex token
+    if start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+      return false;
+    }
+    if start + 17 < bytes.len() && bytes[start + 17].is_ascii_hexdigit() {
+      return false;
+    }
+    true
   }
 }

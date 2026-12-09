@@ -16,6 +16,7 @@ pub struct HardwareDetails {
   pub connection_mode: String,
   pub inverter_model: String,
   pub firmware_version: String,
+  pub dongle_firmware: String,
   pub host_redacted: String,
   pub port: u16,
   pub dongle_serial_redacted: String,
@@ -93,8 +94,12 @@ impl DiagnosticReport {
       self.hardware.inverter_model
     ));
     md.push_str(&format!(
-      "| Firmware Version | {} |\n",
+      "| Inverter Firmware | {} |\n",
       self.hardware.firmware_version
+    ));
+    md.push_str(&format!(
+      "| Dongle Module / Firmware | {} |\n",
+      self.hardware.dongle_firmware
     ));
     md.push_str(&format!(
       "| Target Host / Port | `{}` : `{}` |\n",
