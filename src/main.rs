@@ -7,7 +7,7 @@ use clap::Parser;
 use console::style;
 use dialoguer::{Confirm, Input, Password, Select};
 
-use luxproxy_diag::probe::{run_diagnostics, LogEntry, ProbeConfig};
+use luxproxy_diag::probe::{probe_dongle_http, run_diagnostics, LogEntry, ProbeConfig};
 use luxproxy_diag::psk::{
   compile_time_cipher_suite, compile_time_github_repo, derive_psk, has_compile_time_psk_defaults,
   parse_psk_hex, try_compile_time_credentials, ConcatOrder, HashAlgorithm, PskCredentials,
@@ -491,7 +491,7 @@ fn run() -> Result<(), String> {
     skip_idle_test: cli.skip_idle_test,
   };
 
-  let outcome = run_diagnostics(&probe_config, &mut redactor, print_log_event);
+  let mut outcome = run_diagnostics(&probe_config, &mut redactor, print_log_event);
 
   let is_unspecified = |s: &str| {
     let lower = s.trim().to_ascii_lowercase();
@@ -524,6 +524,54 @@ fn run() -> Result<(), String> {
   }
 
   if is_unspecified(&dongle_firmware) {
+    // If port 80 requires Basic Auth, offer to log in interactively to fetch dongle firmware.
+    let needs_web_auth = outcome
+      .dongle_http
+      .as_ref()
+      .map(|d| d.auth_required && d.summary_string().is_none())
+      .unwrap_or(false);
+    if needs_web_auth && !cli.non_interactive {
+      let realm_label = outcome
+        .dongle_http
+        .as_ref()
+        .and_then(|d| d.auth_realm.as_deref())
+        .map(|r| format!(" (realm=\"{r}\")"))
+        .unwrap_or_default();
+      let try_login = Confirm::new()
+        .with_prompt(format!(
+          "Dongle web portal on port 80{realm_label} requires a login. Enter credentials to auto-detect dongle firmware?"
+        ))
+        .default(false)
+        .interact()
+        .map_err(|e| format!("prompt error: {e}"))?;
+      if try_login {
+        let user: String = Input::new()
+          .with_prompt("Dongle web UI username")
+          .default("admin".to_string())
+          .interact_text()
+          .map_err(|e| format!("prompt error: {e}"))?;
+        let pass: String = Password::new()
+          .with_prompt("Dongle web UI password (input hidden, never saved)")
+          .interact()
+          .map_err(|e| format!("prompt error: {e}"))?;
+        redactor.add_secret_text(&pass);
+        let auth_info = probe_dongle_http(&host, Some((user.trim(), pass.as_str())));
+        if let Some(summary) = auth_info.summary_string() {
+          println!(
+            "  {} [DONGLE] Authenticated and detected dongle info: {summary}.",
+            style("[OK]  ").green().bold()
+          );
+        } else {
+          println!(
+            "  {} [DONGLE] {}",
+            style("[WARN]").yellow().bold(),
+            auth_info.notes
+          );
+        }
+        outcome.dongle_http = Some(auth_info);
+      }
+    }
+
     if let Some(summary) = outcome
       .dongle_http
       .as_ref()
@@ -535,6 +583,12 @@ fn run() -> Result<(), String> {
         style("[OK]  ").green().bold(),
         dongle_firmware
       );
+    } else if let Some(realm) = outcome
+      .dongle_http
+      .as_ref()
+      .and_then(|d| d.auth_realm.as_deref())
+    {
+      dongle_firmware = format!("Unknown (HTTP port 80 realm=\"{realm}\", login required)");
     } else {
       dongle_firmware = "Unknown (could not auto-detect)".to_string();
     }

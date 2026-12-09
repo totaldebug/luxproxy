@@ -155,6 +155,9 @@ pub struct StabilityProbeResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DongleHttpInfo {
   pub http_reachable: bool,
+  pub auth_required: bool,
+  pub server_header: Option<String>,
+  pub auth_realm: Option<String>,
   pub module_name: Option<String>,
   pub sdk_version: Option<String>,
   pub software_version: Option<String>,
@@ -479,6 +482,9 @@ pub fn parse_dongle_http_body(body: &str) -> DongleHttpInfo {
 
   DongleHttpInfo {
     http_reachable: true,
+    auth_required: false,
+    server_header: None,
+    auth_realm: None,
     module_name,
     sdk_version,
     software_version,
@@ -487,11 +493,69 @@ pub fn parse_dongle_http_body(body: &str) -> DongleHttpInfo {
   }
 }
 
-fn http_get_text(host: &str, path: &str, timeout: Duration) -> Result<(u16, String), String> {
+fn base64_encode(input: &[u8]) -> String {
+  const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+  for chunk in input.chunks(3) {
+    let b0 = chunk[0];
+    let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+    let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+    out.push(TABLE[(b0 >> 2) as usize] as char);
+    out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+    if chunk.len() > 1 {
+      out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+    } else {
+      out.push('=');
+    }
+    if chunk.len() > 2 {
+      out.push(TABLE[(b2 & 0x3F) as usize] as char);
+    } else {
+      out.push('=');
+    }
+  }
+  out
+}
+
+fn extract_http_header(headers: &str, name_lower: &str) -> Option<String> {
+  for line in headers.lines().skip(1) {
+    if let Some((k, v)) = line.split_once(':') {
+      if k.trim().eq_ignore_ascii_case(name_lower) {
+        return Some(v.trim().to_string());
+      }
+    }
+  }
+  None
+}
+
+fn extract_realm(www_auth: &str) -> Option<String> {
+  let lower = www_auth.to_ascii_lowercase();
+  let idx = lower.find("realm=")?;
+  let rest = www_auth[idx + 6..].trim();
+  if let Some(stripped) = rest.strip_prefix('"') {
+    stripped.split('"').next().map(|s| s.to_string())
+  } else {
+    rest.split([',', ' ']).next().map(|s| s.to_string())
+  }
+}
+
+fn http_get_text(
+  host: &str,
+  path: &str,
+  timeout: Duration,
+  basic_auth: Option<(&str, &str)>,
+) -> Result<(u16, Option<String>, Option<String>, String), String> {
   let (mut stream, _) = connect_tcp(host, 80, timeout)?;
   let _ = stream.set_read_timeout(Some(timeout));
   let _ = stream.set_write_timeout(Some(timeout));
-  let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+  let auth_header = match basic_auth {
+    Some((user, pass)) => {
+      let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
+      format!("Authorization: Basic {encoded}\r\n")
+    }
+    None => String::new(),
+  };
+  let req =
+    format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth_header}Connection: close\r\n\r\n");
   stream
     .write_all(req.as_bytes())
     .map_err(|e| format!("HTTP write failed: {e}"))?;
@@ -507,35 +571,48 @@ fn http_get_text(host: &str, path: &str, timeout: Duration) -> Result<(u16, Stri
     }
   }
   let text = String::from_utf8_lossy(&resp).to_string();
-  let status_code = text
+  let (headers, body) = text
+    .split_once("\r\n\r\n")
+    .map(|(h, b)| (h, b.to_string()))
+    .unwrap_or((text.as_str(), String::new()));
+  let status_code = headers
     .lines()
     .next()
     .and_then(|line| line.split_whitespace().nth(1))
     .and_then(|code| code.parse::<u16>().ok())
     .unwrap_or(0);
-  let body = text
-    .split_once("\r\n\r\n")
-    .map(|(_, b)| b.to_string())
-    .unwrap_or(text);
-  Ok((status_code, body))
+  let server_header = extract_http_header(headers, "server");
+  let auth_realm = extract_http_header(headers, "www-authenticate").and_then(|v| extract_realm(&v));
+  Ok((status_code, server_header, auth_realm, body))
 }
 
-fn probe_dongle_http(host: &str) -> DongleHttpInfo {
+/// Probe the dongle's HTTP web interface on port 80 (HTTP/1.1) with optional Basic Auth.
+pub fn probe_dongle_http(host: &str, basic_auth: Option<(&str, &str)>) -> DongleHttpInfo {
   let timeout = Duration::from_secs(2);
   let paths = ["/", "/status.html", "/sysinfo.html", "/system.html"];
   let mut saw_reachable = false;
   let mut saw_auth = false;
+  let mut last_server = None;
+  let mut last_realm = None;
 
   for path in paths {
-    match http_get_text(host, path, timeout) {
-      Ok((status, body)) => {
+    match http_get_text(host, path, timeout, basic_auth) {
+      Ok((status, server, realm, body)) => {
         saw_reachable = true;
+        if server.is_some() {
+          last_server = server;
+        }
+        if realm.is_some() {
+          last_realm = realm;
+        }
         if status == 401 || status == 403 {
           saw_auth = true;
           continue;
         }
         if (200..300).contains(&status) {
-          let parsed = parse_dongle_http_body(&body);
+          let mut parsed = parse_dongle_http_body(&body);
+          parsed.server_header = last_server.clone();
+          parsed.auth_realm = last_realm.clone();
           if parsed.summary_string().is_some() {
             return parsed;
           }
@@ -544,6 +621,9 @@ fn probe_dongle_http(host: &str) -> DongleHttpInfo {
       Err(_) if !saw_reachable => {
         return DongleHttpInfo {
           http_reachable: false,
+          auth_required: false,
+          server_header: None,
+          auth_realm: None,
           module_name: None,
           sdk_version: None,
           software_version: None,
@@ -555,14 +635,21 @@ fn probe_dongle_http(host: &str) -> DongleHttpInfo {
     }
   }
 
+  let realm_note = last_realm
+    .as_deref()
+    .map(|r| format!(" (realm=\"{r}\")"))
+    .unwrap_or_default();
   DongleHttpInfo {
     http_reachable: saw_reachable,
+    auth_required: saw_auth,
+    server_header: last_server,
+    auth_realm: last_realm,
     module_name: None,
     sdk_version: None,
     software_version: None,
     web_version: None,
     notes: if saw_auth {
-      "Dongle HTTP web interface (port 80) requires login (HTTP 401/403).".to_string()
+      format!("Dongle HTTP web interface (port 80) requires login (HTTP 401/403){realm_note}.")
     } else {
       "Dongle HTTP web interface (port 80) responded, but version fields were not found."
         .to_string()
@@ -669,7 +756,7 @@ where
       "INFO",
       "Checking dongle web interface (port 80) for module and firmware version...",
     );
-    let info = probe_dongle_http(&config.host);
+    let info = probe_dongle_http(&config.host, None);
     if let Some(summary) = info.summary_string() {
       logger.log("DONGLE", "OK", format!("Detected dongle info: {summary}."));
     } else {
