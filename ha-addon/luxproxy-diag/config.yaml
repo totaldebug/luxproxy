@@ -1,5 +1,5 @@
 name: LuxPower Encrypted Dongle Diagnostics
-version: "0.1.0"
+version: "0.1.0" # x-release-please-version
 slug: luxproxy_diag
 description: Read-only diagnostic tool to test local TLS-PSK connectivity to encrypted LuxPower dongles (E-WIFI ENC / E-LAN ENC).
 arch:
